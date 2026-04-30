@@ -12,7 +12,7 @@ import { listen } from '@tauri-apps/api/event';
  * 設計重點:
  * - 文字串流不經過 React。Rust 端透過 Tauri event 推送已處理的文字段(含 ANSI),
  *   我們直接呼叫 term.write() 餵給 xterm.js。React 不參與 re-render。
- * - WebGL renderer 加速,Canvas 為備援(Phase 1 先只用 WebGL,Phase 4 加備援邏輯)。
+ * - WebGL renderer 加速,但延後到下一個 frame 才掛,避免 RenderService race。
  * - CJK 寬字元由 xterm.js 內建支援。
  * - 預設 10000 行 scrollback。
  */
@@ -64,16 +64,20 @@ export function Terminal() {
     term.loadAddon(searchAddon);
 
     term.open(containerRef.current);
-
-    // WebGL renderer(高效能)
-    try {
-      const webglAddon = new WebglAddon();
-      term.loadAddon(webglAddon);
-    } catch (e) {
-      console.warn('[Terminal] WebGL addon failed, falling back to canvas:', e);
-    }
-
     fitAddon.fit();
+
+    // WebGL renderer 延到下一個 frame 才掛,避免 RenderService 還沒就緒導致
+    // viewport.syncScrollArea 讀到 undefined dimensions 而炸掉。
+    // Phase 4 才會做 WebGL → Canvas 自動 fallback。
+    let webglAddon: WebglAddon | null = null;
+    const rafId = requestAnimationFrame(() => {
+      try {
+        webglAddon = new WebglAddon();
+        term.loadAddon(webglAddon);
+      } catch (e) {
+        console.warn('[Terminal] WebGL addon failed, using default renderer:', e);
+      }
+    });
 
     termRef.current = term;
     fitRef.current = fitAddon;
@@ -84,7 +88,7 @@ export function Terminal() {
       // 通知 Rust 端視窗大小,讓它送 NAWS 給 MUD
       const cols = term.cols;
       const rows = term.rows;
-      // TODO Phase 1 W1: invoke('mud_resize', { cols, rows });
+      // TODO Phase 1 W2: invoke('mud_resize', { cols, rows });
       void cols;
       void rows;
     };
@@ -103,8 +107,12 @@ export function Terminal() {
     term.writeln('');
 
     return () => {
+      cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleResize);
       unlistenOutput.then((fn) => fn());
+      if (webglAddon) {
+        webglAddon.dispose();
+      }
       term.dispose();
       termRef.current = null;
     };

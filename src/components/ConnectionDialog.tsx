@@ -13,22 +13,28 @@ const ENCODING_OPTIONS = [
 ];
 
 export function ConnectionDialog({ onClose }: Props) {
-  const [host, setHost] = useState('kk.muds.idv.tw');
-  const [port, setPort] = useState('4000');
-  const [encoding, setEncoding] = useState('big5');
+  const lastConnection = useConnectionStore((s) => s.lastConnection);
+  const [host, setHost] = useState(lastConnection?.host ?? 'kk.muds.idv.tw');
+  const [port, setPort] = useState(String(lastConnection?.port ?? 4000));
+  const [encoding, setEncoding] = useState(lastConnection?.encoding ?? 'big5');
   const [error, setError] = useState<string | null>(null);
   const setStatus = useConnectionStore((s) => s.setStatus);
+  const setLastConnection = useConnectionStore((s) => s.setLastConnection);
 
   const handleConnect = async () => {
     setError(null);
     setStatus('connecting');
+    const portNum = parseInt(port, 10);
+    if (Number.isNaN(portNum) || portNum < 1 || portNum > 65535) {
+      setError('連接埠必須是 1~65535 的數字');
+      setStatus('disconnected');
+      return;
+    }
     try {
-      await invoke('mud_connect', {
-        host,
-        port: parseInt(port, 10),
-        encoding,
-      });
+      await invoke('mud_connect', { host, port: portNum, encoding });
       setStatus('connected');
+      // 記錄這次連線參數,供 F5 / 重連按鈕使用
+      setLastConnection({ host, port: portNum, encoding });
       onClose();
     } catch (err) {
       setStatus('disconnected');
@@ -48,6 +54,7 @@ export function ConnectionDialog({ onClose }: Props) {
               className="w-full bg-zinc-900 border border-zinc-600 rounded px-2 py-1 outline-none focus:border-blue-500"
               value={host}
               onChange={(e) => setHost(e.target.value)}
+              autoFocus
             />
           </div>
 
