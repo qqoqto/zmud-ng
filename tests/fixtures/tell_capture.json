@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "groups": [
+    {
+      "name": "default",
+      "enabled": true,
+      "triggers": [
+        {
+          "id": "trg_tell_capture",
+          "name": "Tell擷取",
+          "command": "",
+          "patterns": [
+            {"type": "substring", "text": "告訴你"},
+            {"type": "substring", "text": "你告訴"},
+            {"type": "substring", "text": "回答你"},
+            {"type": "substring", "text": "你回答"},
+            {"type": "substring", "text": "說道"}
+          ],
+          "multi_mode": "or",
+          "fire_length": 0,
+          "highlight": null,
+          "lua_code": "cecho(\"Tell訊息\", \"\\n<gray>\" .. os.date(\"[%H:%M:%S]\") .. \" \")\nselectCurrentLine()\ncopy()\nappendBuffer(\"Tell訊息\")",
+          "enabled": true,
+          "priority": 0
+        }
+      ]
+    }
+  ]
+}

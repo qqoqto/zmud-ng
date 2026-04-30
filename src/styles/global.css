@@ -1,0 +1,57 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* xterm.js 樣式覆寫 */
+.xterm {
+  height: 100%;
+  width: 100%;
+  padding: 4px;
+}
+
+.xterm-viewport::-webkit-scrollbar {
+  width: 8px;
+}
+
+.xterm-viewport::-webkit-scrollbar-track {
+  background: #1a1a1a;
+}
+
+.xterm-viewport::-webkit-scrollbar-thumb {
+  background: #444;
+  border-radius: 4px;
+}
+
+.xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: #555;
+}
+
+/* 自繪 IME 候選窗 */
+.ime-composer {
+  position: absolute;
+  background: #2a2a2a;
+  border: 1px solid #555;
+  padding: 4px 8px;
+  font-family: '細明體', 'PMingLiU', monospace;
+  font-size: 12pt;
+  z-index: 9999;
+  color: #fff;
+}
+
+.ime-candidates {
+  position: absolute;
+  background: #2a2a2a;
+  border: 1px solid #555;
+  z-index: 10000;
+  font-family: '細明體', 'PMingLiU', monospace;
+  font-size: 12pt;
+}
+
+.ime-candidate {
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.ime-candidate.selected {
+  background: #4a90e2;
+}

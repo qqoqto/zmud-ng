@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "groups": [
+    {
+      "name": "default",
+      "enabled": true,
+      "timers": [
+        {
+          "id": "tmr_look",
+          "name": "look",
+          "command": "look",
+          "interval_ms": 60000,
+          "lua_code": "",
+          "enabled": false,
+          "repeats": true
+        }
+      ]
+    }
+  ]
+}
