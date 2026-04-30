@@ -12,7 +12,7 @@
 //! - 讀取 task 偵測到 IAC 協商回應時,透過內部 channel 把 raw bytes 送給寫入 task
 //! - 讀取 task 偵測 ECHO 切換時,透過 `mud:echo` 事件通知前端切換密碼模式
 //! - 寫入 task 從 channel 收到 UTF-8 命令、編碼後送出
-//! - 連線結束(對方關閉、本地呼叫 disconnect)時,兩個 task 都優雅退出
+//! - 連線時主動 WILL NAWS、WILL CHARSET(讓伺服器知道我們的視窗大小與編碼)
 
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,6 +27,15 @@ use super::negotiation::IacProcessor;
 const READ_BUFFER_SIZE: usize = 4096;
 const WRITE_CHANNEL_CAPACITY: usize = 64;
 
+// Telnet IAC 字元
+const IAC: u8 = 0xFF;
+const SB: u8 = 0xFA;
+const SE: u8 = 0xF0;
+const WILL: u8 = 0xFB;
+const OPT_NAWS: u8 = 0x1F;
+const OPT_CHARSET: u8 = 0x2A;
+const CHARSET_REQUEST: u8 = 0x01;
+
 #[derive(Debug, thiserror::Error)]
 pub enum TelnetError {
     #[error("io: {0}")]
@@ -37,9 +46,9 @@ pub enum TelnetError {
     Closed,
 }
 
-/// 寫入 channel 的訊息分兩種,用 enum 區分:
+/// 寫入 channel 的訊息分兩種:
 /// - `User`:使用者輸入(UTF-8),走 encoder
-/// - `Raw`:原始 bytes(IAC 回應),不走 encoder
+/// - `Raw`:原始 bytes(IAC 回應、NAWS 子協商等),不走 encoder
 #[derive(Debug)]
 enum WriteMessage {
     User(Vec<u8>),
@@ -47,9 +56,7 @@ enum WriteMessage {
 }
 
 pub struct TelnetSession {
-    /// 寫入 channel
     tx: mpsc::Sender<WriteMessage>,
-    /// 終止訊號:drop 時通知讀寫 task 退出
     _shutdown: tokio::sync::oneshot::Sender<()>,
     pub host: String,
     pub port: u16,
@@ -57,7 +64,7 @@ pub struct TelnetSession {
 }
 
 impl TelnetSession {
-    /// 建立連線。成功後啟動讀寫 task。
+    /// 建立連線。成功後啟動讀寫 task,並主動聲明 WILL NAWS / WILL CHARSET。
     pub async fn connect(
         host: String,
         port: u16,
@@ -73,7 +80,6 @@ impl TelnetSession {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let shutdown_rx = Arc::new(Mutex::new(Some(shutdown_rx)));
 
-        // 讀取 task。讀到 IAC 回應時透過 tx_for_read 把 raw bytes 送給寫入 task。
         let app_read = app.clone();
         let tx_for_read = tx.clone();
         tokio::spawn(read_loop(
@@ -83,22 +89,28 @@ impl TelnetSession {
             tx_for_read,
             shutdown_rx.clone(),
         ));
-
-        // 寫入 task
         tokio::spawn(write_loop(write_half, encoding, rx));
 
-        Ok(Self {
+        let session = Self {
             tx,
             _shutdown: shutdown_tx,
             host,
             port,
             encoding,
-        })
+        };
+
+        // 連線成功 → 主動聲明能力
+        // WILL NAWS:我們會送視窗大小
+        let _ = session.send_raw(vec![IAC, WILL, OPT_NAWS]).await;
+        // WILL CHARSET:我們可以協商編碼(伺服器若 DO,我們再送目標編碼名)
+        let _ = session.send_raw(vec![IAC, WILL, OPT_CHARSET]).await;
+        // 預設視窗大小 80x24,前端 resize 後會更新
+        let _ = session.send_naws(80, 24).await;
+
+        Ok(session)
     }
 
-    /// 送出使用者輸入(UTF-8)。
-    ///
-    /// 自動加上 `\r\n`(MUD 通用換行)。
+    /// 送出使用者輸入(UTF-8),自動加 \r\n。
     pub async fn send(&self, input: &str) -> Result<(), TelnetError> {
         let mut payload = input.as_bytes().to_vec();
         payload.extend_from_slice(b"\r\n");
@@ -109,14 +121,49 @@ impl TelnetSession {
         Ok(())
     }
 
-    /// 送出原始 bytes(供 IAC 回應用,跳過編碼)。
-    #[allow(dead_code)]
+    /// 送出原始 bytes(IAC 回應、子協商)。
     pub async fn send_raw(&self, bytes: Vec<u8>) -> Result<(), TelnetError> {
         self.tx
             .send(WriteMessage::Raw(bytes))
             .await
             .map_err(|_| TelnetError::Closed)?;
         Ok(())
+    }
+
+    /// 送 NAWS 子協商,告訴伺服器我們的視窗有多大(欄 × 行)。
+    ///
+    /// 格式:`IAC SB NAWS <cols_hi> <cols_lo> <rows_hi> <rows_lo> IAC SE`
+    /// 任何 byte 等於 0xFF(IAC)時要 escape 成 0xFF 0xFF。
+    pub async fn send_naws(&self, cols: u16, rows: u16) -> Result<(), TelnetError> {
+        let mut buf = Vec::with_capacity(12);
+        buf.extend_from_slice(&[IAC, SB, OPT_NAWS]);
+        for byte in [
+            (cols >> 8) as u8,
+            (cols & 0xff) as u8,
+            (rows >> 8) as u8,
+            (rows & 0xff) as u8,
+        ] {
+            if byte == IAC {
+                buf.push(IAC);
+                buf.push(IAC);
+            } else {
+                buf.push(byte);
+            }
+        }
+        buf.extend_from_slice(&[IAC, SE]);
+        tracing::debug!("send NAWS {}x{}", cols, rows);
+        self.send_raw(buf).await
+    }
+
+    /// 送 CHARSET 子協商回應(REQUEST = 我們提議使用某個編碼)。
+    /// 在伺服器送來 DO CHARSET 之後呼叫。
+    #[allow(dead_code)]
+    pub async fn send_charset_request(&self, charset_name: &str) -> Result<(), TelnetError> {
+        let mut buf = Vec::with_capacity(charset_name.len() + 8);
+        buf.extend_from_slice(&[IAC, SB, OPT_CHARSET, CHARSET_REQUEST, b' ']);
+        buf.extend_from_slice(charset_name.as_bytes());
+        buf.extend_from_slice(&[IAC, SE]);
+        self.send_raw(buf).await
     }
 }
 
@@ -155,10 +202,8 @@ async fn read_loop(
                         let raw = &buf[..n];
                         tracing::trace!("read {} bytes", n);
 
-                        // 1. 剝離 IAC
                         let iac_result = iac.feed(raw);
 
-                        // 2. IAC 回應 → 透過寫入 channel 送回伺服器
                         if !iac_result.responses.is_empty() {
                             tracing::debug!("iac responses: {:?}", iac_result.responses);
                             if write_tx
@@ -166,25 +211,21 @@ async fn read_loop(
                                 .await
                                 .is_err()
                             {
-                                tracing::warn!("write channel closed, can't send IAC response");
+                                tracing::warn!("write channel closed");
                             }
                         }
 
-                        // 3. ECHO 切換 → 通知前端
-                        // payload 語意:true = echoOn(正常顯示), false = echoOff(密碼模式)
                         if iac_result.got_will_echo {
-                            tracing::info!("server WILL ECHO → entering password mode");
+                            tracing::info!("server WILL ECHO → password mode");
                             let _ = app.emit("mud:echo", false);
                         }
                         if iac_result.got_wont_echo {
-                            tracing::info!("server WONT ECHO → leaving password mode");
+                            tracing::info!("server WONT ECHO → normal mode");
                             let _ = app.emit("mud:echo", true);
                         }
 
-                        // 4. 解碼成 UTF-8
                         let text = decoder.decode(&iac_result.clean);
 
-                        // 5. 推給前端
                         if !text.is_empty() {
                             if let Err(e) = app.emit("mud:output", &text) {
                                 tracing::error!("emit mud:output failed: {}", e);
@@ -201,7 +242,6 @@ async fn read_loop(
         }
     }
 
-    // 收尾:處理還在 decoder buffer 裡的 bytes
     let tail = decoder.finish();
     if !tail.is_empty() {
         let _ = app.emit("mud:output", &tail);
@@ -217,20 +257,14 @@ async fn write_loop(
 
     while let Some(msg) = rx.recv().await {
         let bytes = match msg {
-            WriteMessage::User(payload) => {
-                // 使用者輸入:UTF-8 → 目標編碼
-                match std::str::from_utf8(&payload) {
-                    Ok(s) => encoder.encode(s),
-                    Err(_) => {
-                        tracing::warn!("user payload not valid UTF-8, sending raw");
-                        payload
-                    }
+            WriteMessage::User(payload) => match std::str::from_utf8(&payload) {
+                Ok(s) => encoder.encode(s),
+                Err(_) => {
+                    tracing::warn!("user payload not valid UTF-8, sending raw");
+                    payload
                 }
-            }
-            WriteMessage::Raw(payload) => {
-                // IAC 回應或其他原始 bytes:直接送
-                payload
-            }
+            },
+            WriteMessage::Raw(payload) => payload,
         };
 
         if let Err(e) = write_half.write_all(&bytes).await {

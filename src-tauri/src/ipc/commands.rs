@@ -17,7 +17,6 @@ pub async fn mud_connect(
     let enc = MudEncoding::from_str(&encoding)
         .ok_or_else(|| format!("unsupported encoding: {}", encoding))?;
 
-    // 如果已經有 session,先斷開
     {
         let mut guard = state.session.lock().await;
         if guard.is_some() {
@@ -53,14 +52,19 @@ pub async fn mud_send(input: String, state: State<'_, AppState>) -> Result<(), S
     Ok(())
 }
 
-/// 通知後端視窗大小變化(Phase 1 W2 才會實際送 NAWS)。
+/// 視窗大小變化 → 送 NAWS 子協商給伺服器,讓 KK 知道我們的視窗多大
 #[tauri::command]
 pub async fn mud_resize(
     cols: u16,
     rows: u16,
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
 ) -> Result<(), String> {
     tracing::debug!("resize {}x{}", cols, rows);
-    // TODO: 送 IAC SB NAWS ... IAC SE
+    let guard = state.session.lock().await;
+    if let Some(session) = guard.as_ref() {
+        if let Err(e) = session.send_naws(cols, rows).await {
+            tracing::debug!("send_naws failed (non-fatal): {}", e);
+        }
+    }
     Ok(())
 }

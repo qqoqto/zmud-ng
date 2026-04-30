@@ -21,9 +21,6 @@ use tracing_subscriber::EnvFilter;
 
 use crate::telnet::TelnetSession;
 
-/// 全域應用狀態。
-///
-/// Phase 1 W1 階段只有一個 telnet session。Phase 4 改成多 session(多 tab)。
 pub struct AppState {
     pub session: Arc<Mutex<Option<TelnetSession>>>,
 }
